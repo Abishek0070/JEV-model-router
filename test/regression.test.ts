@@ -89,7 +89,7 @@ before(async () => {
   // Keep the developer's own .env and shell keys out of the tests.
   process.chdir(dir);
   clearKeys();
-  [base, keyedBase] = await Promise.all([startServer(""), startServer("k1,k2")]);
+  [base, keyedBase] = await Promise.all([startServer(""), startServer("k1,k2,k3")]);
 });
 
 async function startServer(gatewayKeys: string): Promise<string> {
@@ -391,4 +391,19 @@ test("memory: quota forgets idle callers, and rejected calls are not stored", ()
   } finally {
     Date.now = realNow;
   }
+});
+
+test("cache: one caller's answer is never served to another", async () => {
+  // Only uncached replies carry _router.
+  const cached = async (key: string) => {
+    const res = await fetch(`${keyedBase}/v1/chat/completions`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: "a", messages: user("cache per caller") }),
+    });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as any)._router === undefined;
+  };
+  assert.equal(await cached("k1"), false);
+  assert.equal(await cached("k1"), true);
+  assert.equal(await cached("k3"), false);
 });

@@ -1,6 +1,6 @@
 {
   "name": "jevrouter-ai",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Open-source production JEV model router. JEV decides the capability tier (fast/balanced/powerful); policy + scoring choose the model. Use as a gateway or embed in-process.",
   "type": "commonjs",
   "license": "MIT",

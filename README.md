@@ -56,8 +56,8 @@ No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic.
                  └────────┬─────────┘
                           ▼
                  ┌──────────────────┐
-                 │   Exact Cache    │  SHA-256 over model, route, messages,
-                 │  (SHA-256, TTL)  │  params, tools. Hit → respond at once.
+                 │   Exact Cache    │  SHA-256 over caller, model, route,
+                 │  (SHA-256, TTL)  │  messages, params, tools. Hit → respond.
                  └────────┬─────────┘  Cached hits keep the original tier.
                           │ miss
                           ▼
@@ -107,7 +107,7 @@ No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic.
 | # | Stage | What happens | Code |
 |---|-------|--------------|------|
 | 1 | Ingress | `POST /v1/chat/completions` (OpenAI, `stream` + `tools` supported), `POST /v1/messages` (Anthropic, non-streaming), `POST /v1/completions` (legacy). Gateway key check (skipped when `GATEWAY_API_KEYS` is empty), per-key quota. | `src/server.ts`, `src/ingress/auth.ts` |
-| 2 | Exact cache | Key = SHA-256 of model, route, messages, temperature, max_tokens, top_p, stop, seed, tools, tool_choice, response_format. TTL 1h, newest 1,000 entries kept. Streaming requests bypass the cache read. | `src/cache/exact.ts` |
+| 2 | Exact cache | Key = SHA-256 of caller (gateway key), model, route, messages, temperature, max_tokens, top_p, stop, seed, tools, tool_choice, response_format. TTL 1h, newest 1,000 entries kept. Streaming requests bypass the cache read. | `src/cache/exact.ts` |
 | 3 | JEV decision | State = concatenated messages (6k chars). One of three endpoints answers with `{ tier, confidence, probabilities }`. Explicit model ids bypass JEV for debugging. | `src/jev/typesafe.ts`, `src/jev/openrouter.ts`, `src/jev/local.ts`, `src/jev/index.ts` |
 | 4 | Tier | `fast` \| `balanced` \| `powerful`. If confidence < `jev.thresholds.review` (default 0.60) and the route allows escalation, the tier moves up one level. | `src/jev/types.ts`, `src/policy/engine.ts` |
 | 5 | Policy engine | `eligible = tiers[tier] ∩ routes[route].allow`, dropping models whose estimated cost (1k in + 300 out tokens) exceeds `max_cost_usd`. Empty result falls back to all of `route.allow`. At startup each `allow` list is narrowed to models whose provider has a key; `mock-echo` stays only if none do. | `src/policy/engine.ts` |
@@ -249,6 +249,7 @@ Target `router_ms p95 < 10ms` (cache + JEV + policy only; provider latency exclu
 - Anthropic ingress is non-streaming; use the OpenAI endpoint for SSE.
 - OpenAI-style `tools` reach OpenAI-compatible providers only; they are stripped (with a telemetry warning) for Anthropic/Gemini targets.
 - Sampling settings a model doesn't accept are left out: `temperature`, `top_p` and `stop` for OpenAI reasoning models, `temperature` and `top_p` for current Claude models, `seed` for all Claude models.
+- The cache is separate per gateway key. Callers without a key share it, and so do all users of an app that embeds the library: turn it off with `cache.exact.enabled: false` if they must not share answers.
 - Quotas are in-memory per instance; use Redis for multi-replica enforcement.
 - Terminate TLS at your ingress; the gateway serves plain HTTP.
 

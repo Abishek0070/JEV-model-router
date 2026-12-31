@@ -6,8 +6,11 @@ type Entry = { result: ProviderResult & { provider: string; model: string; tier?
 const MAX_ENTRIES = 1000;
 const store = new Map<string, Entry>();
 
-export function exactKey(req: ChatRequest, route: string): string {
+// caller keeps one gateway key's answers from being served to another. The
+// in-process library has no caller, so it leaves it empty.
+export function exactKey(req: ChatRequest, route: string, caller = ""): string {
   const norm = JSON.stringify({
+    caller,
     model: req.model ?? null,
     route,
     m: req.messages,

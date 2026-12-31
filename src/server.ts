@@ -104,7 +104,7 @@ async function main(): Promise<void> {
     if (!policy) return reply.code(400).send({ error: `unknown route ${route}` });
 
     const cache0 = performance.now();
-    const key = exactKey(body, route);
+    const key = exactKey(body, route, authHeader);
     const cached = cfg.cache.exact.enabled && !body.stream ? exactGet(key) : null;
     const cache_ms = performance.now() - cache0;
 
