@@ -3,10 +3,13 @@ import type { ChatRequest, ProviderResult } from "../types.js";
 
 type Entry = { result: ProviderResult & { provider: string; model: string; tier?: string; confidence?: number }; expiresAt: number };
 
+const MAX_ENTRIES = 1000;
 const store = new Map<string, Entry>();
 
-export function exactKey(req: ChatRequest): string {
+export function exactKey(req: ChatRequest, route: string): string {
   const norm = JSON.stringify({
+    model: req.model ?? null,
+    route,
     m: req.messages,
     t: req.temperature ?? 1,
     mt: req.max_tokens ?? null,
@@ -31,5 +34,7 @@ export function exactGet(key: string): Entry["result"] | null {
 }
 
 export function exactSet(key: string, result: Entry["result"], ttlMs: number): void {
+  store.delete(key); // re-insert last, so the first key is always the oldest
   store.set(key, { result, expiresAt: Date.now() + ttlMs });
+  if (store.size > MAX_ENTRIES) store.delete(store.keys().next().value!);
 }

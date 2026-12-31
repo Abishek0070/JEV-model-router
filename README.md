@@ -38,7 +38,7 @@ r = client.chat.completions.create(model="auto", messages=[{"role": "user", "con
 print(r.choices[0].message.content)
 ```
 
-No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic.
+No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic. Once a route has a usable real model, `mock-echo` is skipped automatically.
 
 ## End-to-end pipeline architecture
 
@@ -56,8 +56,8 @@ No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic.
                  └────────┬─────────┘
                           ▼
                  ┌──────────────────┐
-                 │   Exact Cache    │  SHA-256 over messages + sampling params
-                 │  (SHA-256, TTL)  │  + tools. Hit → respond immediately.
+                 │   Exact Cache    │  SHA-256 over model, route, messages,
+                 │  (SHA-256, TTL)  │  params, tools. Hit → respond at once.
                  └────────┬─────────┘  Cached hits keep the original tier.
                           │ miss
                           ▼
@@ -107,12 +107,12 @@ No keys needed for dev — requests serve via `mock-echo` + local JEV heuristic.
 | # | Stage | What happens | Code |
 |---|-------|--------------|------|
 | 1 | Ingress | `POST /v1/chat/completions` (OpenAI, `stream` + `tools` supported), `POST /v1/messages` (Anthropic, non-streaming), `POST /v1/completions` (legacy). Gateway key check (skipped when `GATEWAY_API_KEYS` is empty), per-key quota. | `src/server.ts`, `src/ingress/auth.ts` |
-| 2 | Exact cache | Key = SHA-256 of messages, temperature, max_tokens, top_p, stop, seed, tools, tool_choice, response_format. TTL 1h. Streaming requests bypass the cache read. | `src/cache/exact.ts` |
+| 2 | Exact cache | Key = SHA-256 of model, route, messages, temperature, max_tokens, top_p, stop, seed, tools, tool_choice, response_format. TTL 1h, newest 1,000 entries kept. Streaming requests bypass the cache read. | `src/cache/exact.ts` |
 | 3 | JEV decision | State = concatenated messages (6k chars). One of three endpoints answers with `{ tier, confidence, probabilities }`. Explicit model ids bypass JEV for debugging. | `src/jev/typesafe.ts`, `src/jev/openrouter.ts`, `src/jev/local.ts`, `src/jev/index.ts` |
 | 4 | Tier | `fast` \| `balanced` \| `powerful`. If confidence < `jev.thresholds.review` (default 0.60) and the route allows escalation, the tier moves up one level. | `src/jev/types.ts`, `src/policy/engine.ts` |
-| 5 | Policy engine | `eligible = tiers[tier] ∩ routes[route].allow`, dropping models whose estimated cost (1k in + 300 out tokens) exceeds `max_cost_usd`. Empty result falls back to all of `route.allow`. | `src/policy/engine.ts` |
+| 5 | Policy engine | `eligible = tiers[tier] ∩ routes[route].allow`, dropping models whose estimated cost (1k in + 300 out tokens) exceeds `max_cost_usd`. Empty result falls back to all of `route.allow`. At startup each `allow` list is narrowed to models whose provider has a key; `mock-echo` stays only if none do. | `src/policy/engine.ts` |
 | 6 | Scoring | Candidates normalized on cost/latency and ranked. Weights: `cost → {q .4, c .5, l .1}`, `latency → {.3, .2, .5}`, `quality → {.7, .15, .15}`. | `src/scoring/scorer.ts` |
-| 7 | Dispatcher | Tries the plan in scored order, 2 attempts per model, 30s per-attempt timeout. Auth/caller errors (4xx) skip to the next model immediately. `fallback: true` when more than one attempt was needed. | `src/dispatcher/index.ts` |
+| 7 | Dispatcher | Tries the plan in scored order, 2 attempts per model, 120s per-attempt timeout. Auth/caller errors (4xx) skip to the next model immediately. `fallback: true` when more than one attempt was needed. | `src/dispatcher/index.ts` |
 | 8 | Providers | OpenAI/Groq/Ollama share the OpenAI-compatible adapter (`tools`, `tool_choice`, `response_format` forwarded; SSE streaming supported). Anthropic and Gemini use minimal message translation; OpenAI-style tools are stripped there with a telemetry warning. Mock serves dev traffic with zero spend. | `src/providers/openaiCompatible.ts`, `src/providers/native.ts`, `src/providers/registry.ts` |
 | 9 | Telemetry | Every request emits `request_id, route, jev{tier, confidence, provider_used}, policy{priority, eligible}, selected{provider, model}, scoring{score, reason}, latency{cache/jev/policy/provider/router/total}, cost_usd, fallback, cached, warnings`. | `src/telemetry/logger.ts` |
 
@@ -124,7 +124,7 @@ Request: `"Prove that Raft guarantees leader completeness"` with `model: "auto"`
 
 1. Cache miss → JEV (local) returns `{ tier: "powerful", confidence: 0.81 }`.
 2. Policy: `tiers[powerful] ∩ chat.default.allow` → `[claude-sonnet, gpt-reasoning, mock-echo]`.
-3. Scoring (`priority: cost`): mock wins on cost in dev; with real keys and mock removed, `gpt-reasoning` outscores `claude-sonnet` on cost.
+3. Scoring (`priority: cost`): mock wins on cost in dev; with real keys mock is skipped and `claude-sonnet` outscores `gpt-reasoning` on cost.
 4. Dispatcher calls the winner; usage → `cost_usd`; response returns with `_router: { tier, confidence, provider }`; telemetry records the full decision chain.
 
 Try it without spending anything:
@@ -149,7 +149,7 @@ jev:
   thresholds: { review: 0.60 }  # starting point — tune via eval
 cache:
   exact: { enabled: true, ttlMs: 3600000 }
-dispatcher: { perAttemptTimeoutMs: 30000, maxAttemptsPerModel: 2, backoffMs: [100, 300] }
+dispatcher: { perAttemptTimeoutMs: 120000, maxAttemptsPerModel: 2, backoffMs: [100, 300] }
 ```
 
 `jev.thresholds.review` is a starting point only, not a calibrated claim. Measure and tune:
@@ -164,7 +164,7 @@ npm run eval
 **Option A — sidecar (HTTP, any language).**
 
 1. Set one key: `JEV_API_KEY=<typesafe-key>` (or `OPENROUTER_API_KEY=`). No JEV key? Local heuristic routes until you add one.
-2. Add one LLM key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`) or run Ollama locally. Remove `mock-echo` from `tiers`/`allow` in prod.
+2. Add one LLM key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`), or run Ollama locally and add its model to `models`, `tiers` and `allow`. `mock-echo` stops answering as soon as a real model is usable.
 3. `docker compose up`, point the client at `http://localhost:4000/v1`, use `model: "auto"`.
 
 ```python
@@ -187,7 +187,7 @@ await client.messages.create({ model: "auto", max_tokens: 512, messages: [...] }
 npm install jevrouter-ai
 ```
 
-No HTTP hop, no separate process. Same pipeline, shared exact cache. Your app owns auth/TLS/scaling.
+No config file needed to start: without `CONFIG_PATH` or a local `config.example.yaml`, the packaged example config is used. No HTTP hop, no separate process. Same pipeline, shared exact cache. Your app owns auth/TLS/scaling.
 
 ```ts
 import { createRouter } from "jevrouter-ai";
@@ -200,11 +200,12 @@ const res = await router.chat({
   model: "auto",
   messages: [{ role: "user", content: "Explain this Kubernetes error" }],
 });
-// res -> { content, model, provider, tier, confidence, usage, cost_usd, fallback, cached }
+// res -> { content, tool_calls, finish_reason, model, provider, tier, confidence, usage, cost_usd, fallback, cached }
 
 for await (const chunk of router.stream({ model: "auto", messages })) {
-  process.stdout.write(chunk); // text chunks; final return value has the full result
+  process.stdout.write(chunk); // text chunks
 }
+// The full result (tool_calls, usage, cost_usd...) is the generator's return value: iterate with .next() to read it.
 
 const d = await router.decide("Prove Raft leader completeness"); // dry-run, no LLM call
 ```
@@ -214,7 +215,7 @@ const d = await router.decide("Prove Raft leader completeness"); // dry-run, no 
 - `POST /v1/chat/completions` (`model: "auto"` routes via JEV; explicit model id bypasses JEV; `stream: true` returns SSE)
 - `POST /v1/messages` (Anthropic ingress, non-streaming)
 - `POST /v1/routing/decision` (dry-run: tier + scored candidates, no LLM call)
-- `POST /v1/completions`, `GET /v1/models`, `GET /health`, `GET /ready`, `GET /v1/telemetry/recent`
+- `POST /v1/completions`, `GET /v1/models`, `GET /health`, `GET /ready`, `GET /v1/telemetry/recent` (needs a gateway key when `GATEWAY_API_KEYS` is set)
 
 Every response to a routed request carries `_router: { tier, confidence, provider, fallback }`; every request emits the telemetry event described above, so you can always answer why a model was chosen, what JEV thought, which policy applied, what it cost, and whether fallback or cache was involved.
 
@@ -247,6 +248,7 @@ Target `router_ms p95 < 10ms` (cache + JEV + policy only; provider latency exclu
 
 - Anthropic ingress is non-streaming; use the OpenAI endpoint for SSE.
 - OpenAI-style `tools` reach OpenAI-compatible providers only; they are stripped (with a telemetry warning) for Anthropic/Gemini targets.
+- Sampling settings a model doesn't accept are left out: `temperature`, `top_p` and `stop` for OpenAI reasoning models, `temperature` and `top_p` for current Claude models, `seed` for all Claude models.
 - Quotas are in-memory per instance; use Redis for multi-replica enforcement.
 - Terminate TLS at your ingress; the gateway serves plain HTTP.
 

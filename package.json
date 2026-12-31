@@ -1,6 +1,6 @@
 {
   "name": "jevrouter-ai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Open-source production JEV model router. JEV decides the capability tier (fast/balanced/powerful); policy + scoring choose the model. Use as a gateway or embed in-process.",
   "type": "commonjs",
   "license": "MIT",
@@ -13,7 +13,16 @@
   "bugs": {
     "url": "https://github.com/Abishek0070/JEV-model-router/issues"
   },
-  "keywords": ["llm", "router", "gateway", "jev", "model-routing", "openai", "anthropic", "ai-gateway"],
+  "keywords": [
+    "llm",
+    "router",
+    "gateway",
+    "jev",
+    "model-routing",
+    "openai",
+    "anthropic",
+    "ai-gateway"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -40,6 +49,7 @@
     "start": "node dist/src/server.js",
     "dev": "tsx watch src/server.ts",
     "eval": "tsx eval/calibrate.ts",
+    "test": "tsx --test test/regression.test.ts",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },

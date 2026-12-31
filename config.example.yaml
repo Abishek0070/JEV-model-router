@@ -23,44 +23,44 @@ tiers:
 models:
   groq-llama:
     provider: groq
-    upstreamModel: llama-3.3-70b-versatile
-    inputCostPer1M: 0.59
-    outputCostPer1M: 0.79
+    upstreamModel: openai/gpt-oss-120b
+    inputCostPer1M: 0.33
+    outputCostPer1M: 0.71
     quality: 0.72
     latencyMs: 450
   gemini-flash:
     provider: gemini
-    upstreamModel: gemini-2.0-flash
-    inputCostPer1M: 0.35
-    outputCostPer1M: 1.05
+    upstreamModel: gemini-3.5-flash-lite
+    inputCostPer1M: 0.30
+    outputCostPer1M: 2.50
     quality: 0.74
     latencyMs: 520
   gpt-mini:
     provider: openai
-    upstreamModel: gpt-4o-mini
-    inputCostPer1M: 0.15
-    outputCostPer1M: 0.60
+    upstreamModel: gpt-6-luna
+    inputCostPer1M: 0.10
+    outputCostPer1M: 0.50
     quality: 0.82
     latencyMs: 700
   claude-haiku:
     provider: anthropic
-    upstreamModel: claude-3-5-haiku-20241022
-    inputCostPer1M: 0.80
-    outputCostPer1M: 4.00
+    upstreamModel: claude-haiku-5-5
+    inputCostPer1M: 0.10 # prompts up to 100K tokens; 0.50 / 2.50 beyond
+    outputCostPer1M: 0.50
     quality: 0.84
     latencyMs: 750
   claude-sonnet:
     provider: anthropic
-    upstreamModel: claude-sonnet-4-20250514
-    inputCostPer1M: 3.00
-    outputCostPer1M: 15.00
+    upstreamModel: claude-sonnet-5-5
+    inputCostPer1M: 2.00
+    outputCostPer1M: 10.00
     quality: 0.95
     latencyMs: 1400
   gpt-reasoning:
     provider: openai
-    upstreamModel: o4-mini
-    inputCostPer1M: 1.10
-    outputCostPer1M: 4.40
+    upstreamModel: gpt-5.6-terra
+    inputCostPer1M: 2.00
+    outputCostPer1M: 12.00
     quality: 0.94
     latencyMs: 2200
   mock-echo:
@@ -71,11 +71,14 @@ models:
     quality: 0.5
     latencyMs: 5
 
+# Models whose provider has no API key are skipped. mock-echo only answers
+# when a route has no usable real model (or when requested by name).
 routes:
   chat.default:
     priority: cost # cost | latency | quality
     allow:
       - groq-llama
+      - gemini-flash
       - gpt-mini
       - claude-haiku
       - claude-sonnet
@@ -100,6 +103,6 @@ cache:
     ttlMs: 3600000
 
 dispatcher:
-  perAttemptTimeoutMs: 30000
+  perAttemptTimeoutMs: 120000 # models that think can take well over 30s
   maxAttemptsPerModel: 2
   backoffMs: [100, 300]

@@ -1,6 +1,6 @@
 export type Tier = "fast" | "balanced" | "powerful";
 
-export type ChatMessage = { role: "system" | "user" | "assistant" | "tool"; content: string; name?: string };
+export type ChatMessage = { role: "system" | "user" | "assistant" | "tool"; content: string; name?: string; tool_calls?: unknown; tool_call_id?: string };
 
 export type ChatRequest = {
   model: string;
@@ -63,6 +63,8 @@ export type ProviderResult = {
   inputTokens: number;
   outputTokens: number;
   upstreamModel: string;
+  tool_calls?: unknown;
+  finish_reason?: string;
 };
 
 export type TelemetryEvent = {

@@ -1,7 +1,7 @@
 import { loadConfig } from "./config.js";
 import { exactGet, exactKey, exactSet } from "./cache/exact.js";
-import { dispatch } from "./dispatcher/index.js";
-import { buildProviders } from "./providers/registry.js";
+import { dispatch, type DispatchOpts } from "./dispatcher/index.js";
+import { buildProviders, keepUsableModels } from "./providers/registry.js";
 import { OpenAICompatibleProvider } from "./providers/openaiCompatible.js";
 import { scoreCandidates } from "./scoring/scorer.js";
 import { JevRouter } from "./jev/index.js";
@@ -20,6 +20,8 @@ export type RouterChatInput = ChatRequest & { route?: string };
 
 export type RouterChatResult = {
   content: string;
+  tool_calls?: unknown;
+  finish_reason?: string;
   model: string;
   provider: string;
   upstream: string;
@@ -48,16 +50,19 @@ export async function createRouter(opts?: { configPath?: string; env?: Record<st
   const cfg = loadConfig();
   const jev = new JevRouter(cfg);
   const providers = buildProviders();
+  keepUsableModels(cfg, providers);
+
+  const optsOf = (input: RouterChatInput): DispatchOpts => ({ maxTokens: input.max_tokens, temperature: input.temperature, top_p: input.top_p, stop: input.stop, seed: input.seed, tools: input.tools, tool_choice: input.tool_choice, response_format: input.response_format });
 
   async function chat(input: RouterChatInput): Promise<RouterChatResult> {
     if (input.stream) throw new Error("in-process chat() is non-streaming; use router.stream() or the HTTP SSE endpoint");
     const route = input.route && cfg.routes[input.route] ? input.route : routeFor(cfg, input.model || "auto");
     const policy = cfg.routes[route];
-    const key = exactKey(input);
+    const key = exactKey(input, route);
     const cached = cfg.cache.exact.enabled ? exactGet(key) : null;
     if (cached) {
       return {
-        content: cached.content, model: cached.model, provider: cached.provider, upstream: cached.upstreamModel,
+        content: cached.content, tool_calls: cached.tool_calls, finish_reason: cached.finish_reason, model: cached.model, provider: cached.provider, upstream: cached.upstreamModel,
         tier: cached.tier || "balanced", confidence: cached.confidence ?? 1,
         usage: { prompt_tokens: cached.inputTokens, completion_tokens: cached.outputTokens, total_tokens: cached.inputTokens + cached.outputTokens },
         cost_usd: 0, fallback: false, cached: true, warnings: [],
@@ -68,14 +73,14 @@ export async function createRouter(opts?: { configPath?: string; env?: Record<st
     const warnings: string[] = [];
     let d: Awaited<ReturnType<typeof dispatch>>;
     try {
-      d = await dispatch(cfg, providers, plan, input.messages, { maxTokens: input.max_tokens, temperature: input.temperature, tools: input.tools, tool_choice: input.tool_choice, response_format: input.response_format });
+      d = await dispatch(cfg, providers, plan, input.messages, optsOf(input));
     } catch {
       const tried = new Set(plan.map((p) => p.modelId));
       const rest = policy.allow.filter((id) => cfg.models[id] && !tried.has(id));
       if (rest.length === 0) throw new Error("all providers failed");
       const restScored = scoreCandidates(cfg, rest, policy.priority, 1000);
       plan = restScored.map((s) => ({ modelId: s.id, provider: cfg.models[s.id].provider, upstream: cfg.models[s.id].upstreamModel }));
-      d = await dispatch(cfg, providers, plan, input.messages, { maxTokens: input.max_tokens, temperature: input.temperature, tools: input.tools });
+      d = await dispatch(cfg, providers, plan, input.messages, optsOf(input));
       d.fallback = true;
     }
     if (input.tools && (d.provider === "anthropic" || d.provider === "gemini")) {
@@ -84,7 +89,7 @@ export async function createRouter(opts?: { configPath?: string; env?: Record<st
     const cost_usd = costOf(cfg, d.model, d.result.inputTokens, d.result.outputTokens);
     if (cfg.cache.exact.enabled) exactSet(key, { ...d.result, provider: d.provider, model: d.model, tier: pipe.tier, confidence: pipe.confidence }, cfg.cache.exact.ttlMs);
     return {
-      content: d.result.content, model: d.model, provider: d.provider, upstream: d.result.upstreamModel,
+      content: d.result.content, tool_calls: d.result.tool_calls, finish_reason: d.result.finish_reason, model: d.model, provider: d.provider, upstream: d.result.upstreamModel,
       tier: pipe.tier, confidence: pipe.confidence,
       usage: { prompt_tokens: d.result.inputTokens, completion_tokens: d.result.outputTokens, total_tokens: d.result.inputTokens + d.result.outputTokens },
       cost_usd, fallback: d.fallback, cached: false, warnings,
@@ -101,14 +106,14 @@ export async function createRouter(opts?: { configPath?: string; env?: Record<st
     let outT = 0;
     let fallback = false;
     let first = true;
+    let succeeded = false;
+    let tool_calls: unknown;
+    let finish_reason: string | undefined;
     for (const step of plan) {
       const p = providers.get(step.provider);
       try {
         if (p instanceof OpenAICompatibleProvider) {
-          const r = await p.stream(input.messages, step.upstream, {
-            maxTokens: input.max_tokens, temperature: input.temperature, timeoutMs: cfg.dispatcher.perAttemptTimeoutMs,
-            tools: input.tools, tool_choice: input.tool_choice,
-          }, () => {});
+          const r = await p.stream(input.messages, step.upstream, { ...optsOf(input), timeoutMs: cfg.dispatcher.perAttemptTimeoutMs }, () => {});
           // Upstream is buffered by p.stream; re-emit in slices so callers
           // can forward progressively.
           const CH = 120;
@@ -116,25 +121,30 @@ export async function createRouter(opts?: { configPath?: string; env?: Record<st
           content = r.content;
           inT = r.inputTokens;
           outT = r.outputTokens;
+          tool_calls = r.tool_calls;
+          finish_reason = r.finish_reason;
         } else {
-          const d = await dispatch(cfg, providers, [step], input.messages, { maxTokens: input.max_tokens, temperature: input.temperature, tools: input.tools });
+          const d = await dispatch(cfg, providers, [step], input.messages, optsOf(input));
           yield d.result.content;
           content = d.result.content;
           inT = d.result.inputTokens;
           outT = d.result.outputTokens;
+          tool_calls = d.result.tool_calls;
+          finish_reason = d.result.finish_reason;
         }
         selected = step;
         fallback = !first;
+        succeeded = true;
         break;
       } catch {
         first = false;
         continue;
       }
     }
-    if (!content) throw new Error("all providers failed");
+    if (!succeeded) throw new Error("all providers failed");
     const cost_usd = costOf(cfg, selected.modelId, inT, outT);
     return {
-      content, model: selected.modelId, provider: selected.provider, upstream: selected.upstream,
+      content, tool_calls, finish_reason, model: selected.modelId, provider: selected.provider, upstream: selected.upstream,
       tier: pipe.tier, confidence: pipe.confidence,
       usage: { prompt_tokens: inT, completion_tokens: outT, total_tokens: inT + outT },
       cost_usd, fallback, cached: false, warnings: [],

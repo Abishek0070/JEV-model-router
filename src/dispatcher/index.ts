@@ -1,11 +1,11 @@
 import type { AppConfig, ChatMessage, ProviderResult } from "../types.js";
 import { isRetryableStatus } from "../providers/base.js";
-import type { LLMProvider } from "../providers/base.js";
+import type { LLMProvider, ProviderCallOpts } from "../providers/base.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type DispatchPlan = { modelId: string; provider: string; upstream: string }[];
-export type DispatchOpts = { maxTokens?: number; temperature?: number; tools?: unknown; tool_choice?: unknown; response_format?: unknown };
+export type DispatchOpts = Omit<ProviderCallOpts, "timeoutMs">;
 
 // Calls candidates in scored order. Same-model retries with backoff, then next model.
 // Returns first success. fallback=true when more than one attempt was needed.
@@ -26,14 +26,7 @@ export async function dispatch(
     for (let a = 0; a < cfg.dispatcher.maxAttemptsPerModel; a++) {
       attempts += 1;
       try {
-        const result = await p.chat(messages, step.upstream, {
-          maxTokens: opts.maxTokens,
-          temperature: opts.temperature,
-          timeoutMs: cfg.dispatcher.perAttemptTimeoutMs,
-          tools: opts.tools,
-          tool_choice: opts.tool_choice,
-          response_format: opts.response_format,
-        });
+        const result = await p.chat(messages, step.upstream, { ...opts, timeoutMs: cfg.dispatcher.perAttemptTimeoutMs });
         return { result, provider: step.provider, model: step.modelId, attempts, fallback: attempts > 1, latencyMs: performance.now() - t0 };
       } catch (e) {
         lastErr = e;

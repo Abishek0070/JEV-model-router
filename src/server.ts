@@ -5,20 +5,28 @@ import { loadConfig } from "./config.js";
 import { exactGet, exactKey, exactSet } from "./cache/exact.js";
 import { dispatch } from "./dispatcher/index.js";
 import { checkAuth, checkQuota } from "./ingress/auth.js";
-import { buildProviders } from "./providers/registry.js";
+import { buildProviders, keepUsableModels } from "./providers/registry.js";
 import { OpenAICompatibleProvider } from "./providers/openaiCompatible.js";
 import { scoreCandidates } from "./scoring/scorer.js";
 import { costOf, planFor, routeFor, runPipeline } from "./router/pipeline.js";
 import { emitTelemetry, logger, recentTelemetry } from "./telemetry/logger.js";
 import { JevRouter } from "./jev/index.js";
 import { loadDotEnv } from "./dotenv.js";
-import type { ChatRequest } from "./types.js";
+import type { ChatRequest, ProviderResult } from "./types.js";
+
+function choiceOf(r: ProviderResult) {
+  const message = r.tool_calls
+    ? { role: "assistant", content: r.content || null, tool_calls: r.tool_calls }
+    : { role: "assistant", content: r.content };
+  return { index: 0, message, finish_reason: r.finish_reason ?? "stop" };
+}
 
 async function main(): Promise<void> {
   loadDotEnv();
   const cfg = loadConfig();
   const jev = new JevRouter(cfg);
   const providers = buildProviders();
+  keepUsableModels(cfg, providers);
   const app = Fastify({ logger: false });
   await app.register(cors, { origin: true });
 
@@ -54,7 +62,10 @@ async function main(): Promise<void> {
     tiers: cfg.tiers,
     routes: Object.keys(cfg.routes),
   }));
-  app.get("/v1/telemetry/recent", async () => ({ data: recentTelemetry() }));
+  app.get("/v1/telemetry/recent", async (req, reply) => {
+    if (!checkAuth(req.headers.authorization)) return reply.code(401).send({ error: "unauthorized" });
+    return { data: recentTelemetry() };
+  });
 
   // Dry-run: configure your JEV key, then verify routing without spending on LLMs.
   app.post("/v1/routing/decision", async (req, reply) => {
@@ -93,12 +104,12 @@ async function main(): Promise<void> {
     if (!policy) return reply.code(400).send({ error: `unknown route ${route}` });
 
     const cache0 = performance.now();
-    const key = exactKey(body);
+    const key = exactKey(body, route);
     const cached = cfg.cache.exact.enabled && !body.stream ? exactGet(key) : null;
     const cache_ms = performance.now() - cache0;
 
     const warnings: string[] = [];
-    const dispatchOpts = { maxTokens: body.max_tokens, temperature: body.temperature, tools: body.tools, tool_choice: body.tool_choice, response_format: body.response_format };
+    const dispatchOpts = { maxTokens: body.max_tokens, temperature: body.temperature, top_p: body.top_p, stop: body.stop, seed: body.seed, tools: body.tools, tool_choice: body.tool_choice, response_format: body.response_format };
 
     const finish = (ev: Parameters<typeof emitTelemetry>[0]) => emitTelemetry({ ...ev, warnings: warnings.length ? warnings : undefined });
 
@@ -125,7 +136,7 @@ async function main(): Promise<void> {
         try {
           if (p instanceof OpenAICompatibleProvider) {
             const r = await p.stream(body.messages, step.upstream, { ...dispatchOpts, timeoutMs: cfg.dispatcher.perAttemptTimeoutMs }, (line) => {
-              reply.raw.write(`${line}\n`);
+              reply.raw.write(`${line}\n\n`);
             });
             content = r.content;
             inT = r.inputTokens;
@@ -140,6 +151,7 @@ async function main(): Promise<void> {
           }
           selected = step;
           fallback = !first;
+          streamError = null;
           break;
         } catch (e) {
           streamError = e instanceof Error ? e.message : "stream failed";
@@ -188,7 +200,7 @@ async function main(): Promise<void> {
         });
         return reply.send({
           id: request_id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model: cached.model,
-          choices: [{ index: 0, message: { role: "assistant", content: cached.content }, finish_reason: "stop" }],
+          choices: [choiceOf(cached)],
           usage: { prompt_tokens: cached.inputTokens, completion_tokens: cached.outputTokens, total_tokens: cached.inputTokens + cached.outputTokens },
         });
       }
@@ -228,7 +240,7 @@ async function main(): Promise<void> {
 
       return reply.send({
         id: request_id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model: d.model,
-        choices: [{ index: 0, message: { role: "assistant", content: d.result.content }, finish_reason: "stop" }],
+        choices: [choiceOf(d.result)],
         usage: { prompt_tokens: d.result.inputTokens, completion_tokens: d.result.outputTokens, total_tokens: d.result.inputTokens + d.result.outputTokens },
         _router: { tier: pipe.tier, confidence: pipe.confidence, provider: d.provider, fallback: d.fallback },
       });
@@ -252,16 +264,15 @@ async function main(): Promise<void> {
   // ---- Anthropic ingress: point Anthropic SDK / Claude Code at the router ----
   // SDK baseURL -> http://host:4000 (it appends /v1/messages). Non-streaming in v0.2.
   app.post("/v1/messages", async (req, reply) => {
-    const authHeader = (req.headers["x-api-key"] as string) || req.headers.authorization;
-    if (!checkAuth(typeof authHeader === "string" && authHeader.startsWith("Bearer") ? authHeader : authHeader ? `Bearer ${(authHeader as string).replace(/^Bearer\s+/i, "")}` : undefined)) {
+    const token = ((req.headers["x-api-key"] as string) || req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    const authorization = token ? `Bearer ${token}` : undefined;
+    if (!checkAuth(authorization)) {
       return reply.code(401).send({ type: "error", error: { type: "authentication_error", message: "unauthorized" } });
     }
-    const quotaId = (typeof authHeader === "string" ? authHeader : req.ip) as string;
-    if (!checkQuota(quotaId)) return reply.code(429).send({ type: "error", error: { type: "rate_limit_error", message: "rate limited" } });
     const body = req.body as {
       model: string; system?: string | { type: string; text?: string }[];
       messages: { role: string; content: string | { type: string; text?: string }[] }[];
-      max_tokens: number; temperature?: number; stream?: boolean;
+      max_tokens: number; temperature?: number; top_p?: number; stop_sequences?: string[]; stream?: boolean;
     };
     if (body.stream) return reply.code(400).send({ type: "error", error: { type: "invalid_request_error", message: "streaming on /v1/messages is not supported in v0.2; use POST /v1/chat/completions with stream:true" } });
     if (!body?.messages?.length) return reply.code(400).send({ type: "error", error: { type: "invalid_request_error", message: "messages required" } });
@@ -280,13 +291,16 @@ async function main(): Promise<void> {
       ],
       max_tokens: body.max_tokens,
       temperature: body.temperature,
+      top_p: body.top_p,
+      stop: body.stop_sequences,
     };
+    // The chat route applies the quota, so pass on who is really calling.
     const res = await app.inject({
-      method: "POST", url: "/v1/chat/completions", payload: chatReq,
-      headers: { authorization: typeof authHeader === "string" && authHeader.startsWith("Bearer") ? authHeader : `Bearer ${authHeader || ""}` },
+      method: "POST", url: "/v1/chat/completions", payload: chatReq, remoteAddress: req.ip,
+      headers: authorization ? { authorization } : {},
     });
     const json = res.json() as { choices?: { message?: { content?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string; error?: unknown };
-    if (res.statusCode !== 200) return reply.code(res.statusCode).send({ type: "error", error: { type: "api_error", message: String((json as { error?: unknown }).error || "dispatch failed") } });
+    if (res.statusCode !== 200) return reply.code(res.statusCode).send({ type: "error", error: { type: res.statusCode === 429 ? "rate_limit_error" : "api_error", message: String((json as { error?: unknown }).error || "dispatch failed") } });
     const text = json.choices?.[0]?.message?.content || "";
     return reply.send({
       id: `msg_${crypto.randomBytes(6).toString("hex")}`,
@@ -298,10 +312,10 @@ async function main(): Promise<void> {
   });
 
   app.post("/v1/completions", async (req, reply) => {
-    const body = req.body as { model: string; prompt: string; max_tokens?: number; temperature?: number };
+    const body = req.body as { model: string; prompt: string } & Pick<ChatRequest, "max_tokens" | "temperature" | "top_p" | "stop" | "seed">;
     if (!body?.prompt) return reply.code(400).send({ error: "prompt required" });
-    const chatBody: ChatRequest = { model: body.model, messages: [{ role: "user", content: body.prompt }], max_tokens: body.max_tokens, temperature: body.temperature };
-    const res = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: chatBody, headers: { authorization: req.headers.authorization as string } });
+    const chatBody: ChatRequest = { model: body.model, messages: [{ role: "user", content: body.prompt }], max_tokens: body.max_tokens, temperature: body.temperature, top_p: body.top_p, stop: body.stop, seed: body.seed };
+    const res = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: chatBody, remoteAddress: req.ip, headers: req.headers.authorization ? { authorization: req.headers.authorization } : {} });
     const json = res.json() as { choices?: { message?: { content?: string } }[]; usage?: unknown; id?: string; model?: string; error?: unknown };
     if (res.statusCode !== 200) return reply.code(res.statusCode).send(json);
     return reply.send({ id: json.id, object: "text_completion", created: Math.floor(Date.now() / 1000), model: json.model, choices: [{ text: json.choices?.[0]?.message?.content || "", finish_reason: "stop" }], usage: json.usage });
