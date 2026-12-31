@@ -31,6 +31,8 @@ jobs:
           node-version: 20
           registry-url: https://npm.pkg.github.com/
       - run: npm ci
+      # GitHub Packages needs an owner-scoped name; the npm package stays unscoped.
+      - run: npm pkg set name=@abishek0070/jevrouter-ai
       - run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{secrets.GITHUB_TOKEN}}
